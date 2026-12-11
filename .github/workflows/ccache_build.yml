@@ -1,0 +1,425 @@
+name: CCache Build
+
+on:
+  # push:
+  #   paths: .github/workflows/cached_build.yml
+  workflow_dispatch:
+    inputs:
+      timeout:
+        description: "Timeout in minutes"
+        required: false
+        type: number
+        default: 330
+      run-vscode-server:
+        description: "Run vscode server"
+        required: false
+        type: boolean
+        default: false
+      keep-alive:
+        description: "Keep alive"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+  actions: write
+
+# Prevent two builds from simultaneously creating competing ccache entries.
+# concurrency:
+#   group: chromium-build
+#   cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+      cacheKey: ${{ steps.generate-cacheKey.outputs.cacheKey }}
+    steps:
+      - name: Print envs
+        run: |
+          echo "inputs: ${{ toJson(inputs) }}"
+          echo "github: ${{ toJson(github) }}"
+
+      - uses: zongou/run-vscode-server@main
+        name: Run vscode server
+        if: inputs.run-vscode-server || inputs.run-vscode-server == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref }}
+        with:
+          token: ${{ inputs.vscode-server-token || secrets.VSCODE_SERVER_TOKEN }}
+
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              lsb-release \
+              file \
+              nano \
+              git \
+              curl \
+              python3 \
+              python3-pillow \
+              imagemagick \
+              librsvg2-bin \
+              ccache
+
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y libgcc-s1:i386
+
+      - name: Update vanadium
+        run: |
+          cd vanadium
+          git fetch --tags
+          latest_tag=$(git tag | sort -V | tail -n1)
+          git checkout $latest_tag
+          cd ..
+          git add vanadium
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+          if ! git diff --staged --quiet; then
+            git commit -am "update to $latest_tag"
+            git push
+          fi
+
+      - name: Set environment
+        run: |
+          chmod +x *.sh
+          timestamp=$(date +%s)
+          echo timestamp=${timestamp} >> $GITHUB_ENV
+          echo "VERSION=$(git -C vanadium describe --tags | grep -m1 -o '^[0-9]\+\(\.[0-9]\+\)\{3\}')" >> $GITHUB_ENV
+          echo "SCRIPT_DIR=${{ github.workspace }}" >> $GITHUB_ENV
+
+      # - name: Max build space
+      #   run: |
+      #     sudo rm -rf /usr/share/dotnet
+      #     sudo rm -rf /usr/local/lib/android
+      #     sudo rm -rf /opt/ghc
+      #     sudo swapoff -a
+      #     sudo rm -f /mnt/swapfile
+
+      - name: Restore data
+        id: restore-data
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/ccache
+          key: ccache-chromium-${{ env.VERSION }}-
+          restore-keys: |
+            ccache-chromium-${{ env.VERSION }}-
+            ccache-chromium-
+            ccache-
+
+      - name: Print cache hit status
+        run: |
+          echo "cache-primary-key=${{ steps.restore-data.outputs.cache-primary-key }}"
+          echo "cache-hit=${{ steps.restore-data.outputs.cache-hit }}"
+          echo "cache-matched-key=${{ steps.restore-data.outputs.cache-matched-key }}"
+
+      - name: Setup ccache
+        run: |
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          mkdir -p "$CCACHE_DIR"
+
+          export CCACHE_BASEDIR="${{ github.workspace }}"
+          export CCACHE_NOHASHDIR=1
+
+          # use_clang_modules=false is set in args.gn, so "modules" is not needed here.
+          export CCACHE_SLOPPINESS="time_macros,include_file_mtime,include_file_ctime,file_stat_matches,pch_defines"
+          
+          # Limit is below GitHub cache quota of 10 GiB.
+          ccache --set-config=max_size=6G
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=1
+          ccache --set-config=file_clone=true
+
+          echo CCACHE_DIR="${CCACHE_DIR}" >> $GITHUB_ENV
+          echo CCACHE_BASEDIR="${CCACHE_BASEDIR}" >> $GITHUB_ENV
+          echo CCACHE_NOHASHDIR="${CCACHE_NOHASHDIR}" >> $GITHUB_ENV
+          echo CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS}" >> $GITHUB_ENV
+
+          echo "=== ccache: version/config ==="
+          ccache --version | head -1
+          ccache -p | grep -E 'cache_dir|max_size|compression|sloppiness|base_dir|hash_dir' || true
+
+          echo "=== ccache: restored cache stats ==="
+          ccache -s
+
+          # Further counters will relate only to the current run.
+          ccache -z
+
+      - name: Get depot_tools
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          echo "${{ github.workspace }}/depot_tools" >> $GITHUB_PATH
+
+      - name: Get chromium source ${{ env.VERSION }}
+        env:
+          CHROMIUM_SOURCE: https://github.com/chromium/chromium.git
+          # CHROMIUM_SOURCE: https://chromium.googlesource.com/chromium/src.git
+        run: |
+          mkdir -p chromium/src/out/Default
+          cd chromium/src
+
+          git init --initial-branch main
+          git remote add origin $CHROMIUM_SOURCE
+          git fetch --depth 1 $CHROMIUM_SOURCE +refs/tags/$VERSION:chromium_$VERSION
+          git checkout $VERSION
+
+          cp ${{ github.workspace }}/.gclient ${{ github.workspace }}/chromium/.gclient
+
+      - name: Apply vanadium patches
+        working-directory: chromium/src
+        run: |
+          # https://grapheneos.org/build#browser-and-webview
+          rm -rf ${{ github.workspace }}/vanadium/patches/*trichrome-{apk-build-targets,browser-apk-targets}.patch
+          rm -rf ${{ github.workspace }}/vanadium/patches/*{detailed,supported}-language*.patch
+          rm -rf ${{ github.workspace }}/vanadium/patches/*javascript-optimizer-{site-setting,settings-UI}.patch
+          rm -rf ${{ github.workspace }}/vanadium/patches/*component-updates.patch
+          rm -rf ${{ github.workspace }}/vanadium/patches/*{pdf,PDF,for-content-public,toolbar-button,configs-from-config-app,new-tab-card,predictive-back*}*.patch
+          # rm -rf ${{ github.workspace }}/vanadium/patches/*crashpad*.patch
+
+          replace() {
+            export org=$2 new=$3
+            find $1 -type f -exec sed -i 's@'$org'@'$new'@g' {} \;
+          }
+
+          replace "${{ github.workspace }}/vanadium/patches" "VANADIUM" "TITANIUM"
+          replace "${{ github.workspace }}/vanadium/patches" "Vanadium" "Titanium"
+          replace "${{ github.workspace }}/vanadium/patches" "vanadium" "titanium"
+
+          # Without -3: replace changes blob hashes in patch headers and git am -3 fails
+          # with "sha1 information is lacking or useless".
+          if ! git am --whitespace=nowarn --keep-non-patch ${{ github.workspace }}/vanadium/patches/*.patch; then
+            echo "::error::Vanadium patches failed to apply"
+            git am --show-current-patch=diff | head -40 || true
+            exit 1
+          fi
+      - name: gclient sync & runhooks
+        working-directory: chromium/src
+        run: |
+          gclient sync -D --no-history --nohooks
+          gclient runhooks
+          ./build/install-build-deps.sh --no-prompt
+
+      - name: Ccache clang version check
+        working-directory: chromium/src
+        run: |
+          CLANG_REV=$(cat third_party/llvm-build/Release+Asserts/cr_build_revision 2>/dev/null || true)
+
+          if [ -n "$CLANG_REV" ]; then
+            export CCACHE_COMPILERCHECK="string:$CLANG_REV"
+            echo "clang revision: $CLANG_REV"
+          else
+            export CCACHE_COMPILERCHECK=content
+            echo "::warning::cr_build_revision not found; using CCACHE_COMPILERCHECK=content"
+          fi
+
+          echo CCACHE_COMPILERCHECK=$CCACHE_COMPILERCHECK >> $GITHUB_ENV
+
+      - name: Patch
+        working-directory: chromium/src
+        run: |
+          sed -i "3isource common.sh" ${{ github.workspace }}/patch.sh
+          ${{ github.workspace }}/patch.sh
+      
+      - name: Configure
+        working-directory: chromium/src
+        run: |
+          mkdir -p ${{ github.workspace }}/chromium/src/out/Default
+          mkdir -p ${{ github.workspace }}/chromium/src/out/tmp
+          mkdir -p ${{ github.workspace }}/chromium/src/out/release
+          cp ${{ github.workspace }}/args.gn out/Default/args.gn
+          # curl -L https://github.com/dandelions/android-titanium-browser/raw/refs/heads/main/args.gn > out/Default/args.gn
+          sed -i 's/target_cpu = "arm"/target_cpu = "arm64"/' out/Default/args.gn
+          sed -i 's/io.github.jqssun.helium/com.android.desktopchromium/g' out/Default/args.gn
+          gn gen out/Default # gn args out/Default; echo 'treat_warnings_as_errors = false' >> out/Default/args.gn
+
+      - name: Ccache toolchain check
+        working-directory: chromium/src
+        run: |
+          echo "=== ccache toolchain check ==="
+          TC_FILE=$(find out/Default -maxdepth 1 -name 'toolchain.ninja' -print -quit)
+
+          if [ -n "$TC_FILE" ]; then
+              if ! grep -q 'ccache' "$TC_FILE"; then
+                  echo "::error::ccache is missing from $TC_FILE"
+                  grep -m3 -E 'command = .*clang' "$TC_FILE" || true
+                  exit 1
+              fi
+              grep -m1 -E 'command = .*ccache' "$TC_FILE" | cut -c1-220
+          else
+              echo "::warning::toolchain.ninja not found — ccache check skipped"
+          fi
+
+          # ─── Short ccache check ───────────────────────────────────────────────────
+          echo "=== ccache SELF-TEST ==="
+
+          export CCACHE_LOGFILE=/tmp/ccache-selftest.log
+          rm -f "$CCACHE_LOGFILE"
+
+          if timeout 600 ninja -C out/Default obj/base/base/values.o 2>/dev/null; then
+              rm -f out/Default/obj/base/base/values.o
+              timeout 600 ninja -C out/Default obj/base/base/values.o 2>/dev/null || true
+
+              unset CCACHE_LOGFILE
+
+              echo "--- self-test statistics ---"
+              ccache -s
+
+              echo "--- ccache results ---"
+              grep -h 'Result:' /tmp/ccache-selftest.log \
+                  | sed -E 's/^.*Result: //' \
+                  | sort \
+                  | uniq -c \
+                  | sort -rn \
+                  || echo "ccache was not called"
+          else
+              unset CCACHE_LOGFILE
+              echo "::warning::ccache self-test skipped: values.o failed to build"
+          fi
+
+          echo "=== end SELF-TEST ==="
+
+      - name: Before compilation
+        run: |
+          df -h / | tail -1
+          free -g | head -2
+
+      - name: Build
+        id: build
+        working-directory: chromium/src
+        run: |
+          if timeout ${{  inputs.timeout || 330 }}m ninja -C out/Default chrome_public_apk; then
+            status=$?
+            echo status=$status
+            echo status=$status >> $GITHUB_OUTPUT
+          else
+            status=$?
+            echo status=$status
+            echo status=$status >> $GITHUB_OUTPUT
+
+            if test $status -ne 124; then
+              exit $status
+            fi
+          fi
+
+      - name: Build failed
+        if: steps.build.outputs.status != 124 && steps.build.outputs.status != 0
+        working-directory: chromium/src
+        run: |
+          echo build failed
+
+      - name: Build timeout
+        if: steps.build.outputs.status == 124
+        run: echo build not finished
+
+      - name: Build complete
+        if: steps.build.outputs.status == 0
+        working-directory: chromium/src
+        run: |
+          echo build complete
+          cp $(find out/Default/apks -name 'Chrome*.apk') out/tmp/$VERSION-arm64-v8a.apk
+
+      - name: After compilation
+        working-directory: chromium/src
+        run: |
+          echo "=== ccache stats (current run) ==="
+          ccache --version | head -1
+          ccache --show-stats -v || ccache --show-stats
+
+          echo "=== cache size ==="
+          du -sh "$CCACHE_DIR" || true
+
+      - name: generate cache key
+        id: generate-cacheKey
+        run: |
+          echo cacheKey=ccache-chromium-${{ env.VERSION }}-${{ env.timestamp }} >> $GITHUB_OUTPUT
+
+      - name: Store ccache cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cache/ccache
+          key: ${{ steps.generate-cacheKey.outputs.cacheKey }}
+
+      - name: Continue build action
+        if: steps.build.outputs.status == 124
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref }}
+        run: |
+          gh workflow run ccache_build.yml \
+           --ref "$GITHUB_REF_NAME" \
+           -f timeout="330"
+
+      # - name: Set sign keys
+      #   env:
+      #     LOCAL_TEST_JKS: ${{ secrets.LOCAL_TEST_JKS }}
+      #     STORE_TEST_JKS: ${{ secrets.STORE_TEST_JKS }}
+      #   run: |
+      #     mkdir -p ${{ github.workspace }}/keys
+      #     echo $LOCAL_TEST_JKS | base64 -d > ${{ github.workspace }}/keys/local.properties
+      #     echo $STORE_TEST_JKS | base64 -d > ${{ github.workspace }}/keys/test.jks
+      #     unset LOCAL_TEST_JKS
+      #     unset STORE_TEST_JKS
+
+      - name: Set sign keys
+        if: steps.build.outputs.status == 0
+        run: |
+          mkdir -p ${{ github.workspace }}/keys
+          curl -Lk https://raw.githubusercontent.com/termux/termux-app/refs/heads/master/app/testkey_untrusted.jks > ${{ github.workspace }}/keys/test.jks
+
+      - name: Sign
+        if: steps.build.outputs.status == 0
+        working-directory: chromium/src
+        run: |
+          export PATH=$PWD/third_party/jdk/current/bin/:$PATH
+          export ANDROID_HOME=$PWD/third_party/android_sdk/public
+          export apksigner=$(find $ANDROID_HOME/build-tools -name apksigner | sort | tail -n 1)
+          $apksigner sign -verbose -ks ${{ github.workspace }}/keys/test.jks \
+            --ks-pass "pass:xrj45yWGLbsO7W0v" \
+            --key-pass "pass:xrj45yWGLbsO7W0v" \
+            --ks-key-alias "alias" \
+            --out out/release/$VERSION-arm64-v8a.apk \
+            out/tmp/$VERSION-arm64-v8a.apk
+          rm -rf ${{ github.workspace }}/keys
+
+      - name: Set
+        if: steps.build.outputs.status == 0
+        run: |
+          mv $(find chromium/src/out/release -name '*arm64-v8a.apk') ${{ env.VERSION }}-${{ env.timestamp }}-arm64-v8a.apk
+
+      - name: Publish
+        if: steps.build.outputs.status == 0
+        uses: softprops/action-gh-release@v3.0.3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          name: v${{ env.VERSION }}
+          tag_name: v${{ env.VERSION }}
+          files: |
+            ${{ env.VERSION }}-${{ env.timestamp }}-arm64-v8a.apk
+
+      - name: Attest
+        if: steps.build.outputs.status == 0
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            ${{ env.VERSION }}-${{ env.timestamp }}-arm64-v8a.apk
+
+      - name: Keep alive
+        if: inputs.keep-alive || inputs.keep-alive == 'true'
+        run: sleep 6h
