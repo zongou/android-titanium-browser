@@ -206,6 +206,7 @@ jobs:
             git am --show-current-patch=diff | head -40 || true
             exit 1
           fi
+          
       - name: gclient sync & runhooks
         working-directory: chromium/src
         run: |
@@ -240,7 +241,7 @@ jobs:
           mkdir -p ${{ github.workspace }}/chromium/src/out/Default
           mkdir -p ${{ github.workspace }}/chromium/src/out/tmp
           mkdir -p ${{ github.workspace }}/chromium/src/out/release
-          cp ${{ github.workspace }}/args.gn out/Default/args.gn
+          cp ${{ github.workspace }}/my_args.gn out/Default/args.gn
           # curl -L https://github.com/dandelions/android-titanium-browser/raw/refs/heads/main/args.gn > out/Default/args.gn
           sed -i 's/target_cpu = "arm"/target_cpu = "arm64"/' out/Default/args.gn
           sed -i 's/io.github.jqssun.helium/com.android.desktopchromium/g' out/Default/args.gn
